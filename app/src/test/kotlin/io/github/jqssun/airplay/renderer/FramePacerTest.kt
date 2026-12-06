@@ -134,6 +134,25 @@ class FramePacerTest {
     }
 
     @Test
+    fun framesAreDueOnScreenWithTheirSound() {
+        val sim = Sim()
+        sim.audioNs = 250 * MS
+        sim.run(10.0) { 40 * MS }
+        val f = sim.frame(40 * MS)
+        // shown exactly when the audio of the same instant is heard; fed early enough to decode
+        assertEquals(f.ptsMono + 250 * MS, sim.p.presentNs)
+        assertEquals(FramePacer.LEAD_NS + FramePacer.DISPLAY_COMP_NS, sim.p.presentNs - f.feedAt)
+        sim.p.userOffsetNs = 30 * MS
+        sim.run(5.0) { 40 * MS }
+        val g = sim.frame(40 * MS)
+        assertEquals(g.ptsMono + 280 * MS, sim.p.presentNs)
+        // sender not synced yet: nothing to pace by, shown as soon as it decodes
+        val p = FramePacer()
+        p.schedule(0L, 1_000 * MS)
+        assertEquals(0L, p.presentNs)
+    }
+
+    @Test
     fun delayChangesAtMostSlewStepPerFrame() {
         val sim = Sim()
         sim.audioNs = 200 * MS

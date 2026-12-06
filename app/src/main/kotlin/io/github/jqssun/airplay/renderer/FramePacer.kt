@@ -11,8 +11,9 @@ import kotlin.math.max
  * safe: VideoRenderer calls it under its queue lock. times are ns; "mono" = System.nanoTime()
  * (CLOCK_MONOTONIC), sender timestamps arrive as CLOCK_REALTIME.
  *
- * a frame stamped pts is fed to the decoder at pts + delay - LEAD, so frames reach the screen
- * at the cadence they were captured instead of whenever wi-fi delivered them. delay tracks the
+ * a frame stamped pts is due on screen at pts + delay + DISPLAY_COMP (presentNs: VsyncCadence
+ * picks the vsync, the GL pipeline queues it for exactly that one) and is fed to the decoder
+ * LEAD + DISPLAY_COMP before, so wi-fi burstiness and decode time never reach the screen. delay tracks the
  * audio presentation delay (lip-sync) while audio plays, else a high percentile of how late
  * video arrives (never below the last lip-sync delay of the session); it moves only a little
  * per frame so motion never visibly speeds up or stalls, except where nothing is moving anyway
@@ -52,6 +53,9 @@ class FramePacer {
     var totalLate = 0L; private set
     // arrival gaps whose first frame came too late for its slot (wi-fi stalls)
     var stalls = 0; private set
+    // when the frame last passed to schedule() is due on screen (mono ns); 0 = unpaced (sender
+    // not synced yet): show it as soon as it decodes
+    var presentNs = 0L; private set
 
     private var sessionStartNs = NONE
     private var lastPtsMonoNs = NONE
@@ -113,6 +117,7 @@ class FramePacer {
         nextPolicyNs = NONE
         saneRawFrames = 0
         stalls = 0
+        presentNs = 0L
         lastArrivalNs = NONE
         backlogEndPtsNs = NONE
         backlogUntilNs = NONE
@@ -174,7 +179,10 @@ class FramePacer {
         if (sessionStartNs == NONE) sessionStartNs = nowNs
         update(nowNs)
         // sender not NTP synced yet: nothing to pace by, keep order and feed asap
-        if (ptsRealtimeNs == 0L || !hasClockOffset) return _ordered(nowNs, nowNs)
+        if (ptsRealtimeNs == 0L || !hasClockOffset) {
+            presentNs = 0L
+            return _ordered(nowNs, nowNs)
+        }
 
         val rawPtsMonoNs = ptsRealtimeNs - clockOffsetNs
         val raw = nowNs - rawPtsMonoNs
@@ -237,6 +245,7 @@ class FramePacer {
 
         _slew(ptsMonoNs, nowNs)
         val feedAtNs = ptsMonoNs + delayNs - LEAD_NS
+        presentNs = ptsMonoNs + delayNs + DISPLAY_COMP_NS
         val late = nowNs > feedAtNs
         if (head && late) stalls++
         _record(nowNs, lateness, late, inWindow = !backlog && !provisional && abs(lateness) <= JUMP_NS)
@@ -513,9 +522,11 @@ class FramePacer {
         const val MAX_DELAY_NS = 800 * MS
         // with the user offset on top; the queue holds a frame at most MAX_HOLD_NS
         const val MAX_TOTAL_DELAY_NS = 900 * MS
-        // feed this long before the frame's slot: decode takes ~3 ms
-        const val LEAD_NS = 8 * MS
-        // decoder output -> light on screen, ~1 vsync at 60 Hz
+        // feed this long before the frame's slot. the frame is queued to the display ahead of its
+        // vsync, so this covers decoding (6..22 ms for 1080p on a Realtek TV SoC), the GL draw and
+        // the compositor latching it one vsync early, with room to spare
+        const val LEAD_NS = 40 * MS
+        // slot -> the frame's vsync: the frame is due on screen this long after its slot
         const val DISPLAY_COMP_NS = 16 * MS
         // on top of the p95 arrival lateness when pacing by video
         const val VIDEO_MARGIN_NS = 15 * MS

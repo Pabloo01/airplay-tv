@@ -19,9 +19,11 @@ import kotlin.concurrent.withLock
  * mirrored video -> MediaCodec -> VideoPipeline.
  *
  * smooth playback (default): feedFrame() only queues the compressed frame; a scheduler thread
- * feeds each one at its timestamp + delay (FramePacer) and renders its output right away, so
- * wi-fi burstiness no longer reaches the screen. off, or outside a mirroring session, frames
- * are decoded on the caller's thread as they arrive.
+ * feeds each one ahead of its timestamp + delay (FramePacer), and the frame is queued to the
+ * display for one exact vsync (VsyncCadence on the measured VsyncClock grid), passed through
+ * the decoder as its render timestamp. wi-fi burstiness, decode time and the beat between the
+ * sender's and the TV's refresh rates no longer reach the screen. off, or outside a mirroring
+ * session, frames are decoded on the caller's thread and shown as they arrive.
  *
  * locks: `lock` guards codec/pipeline/stats, `qLock` the frame queue + pacer; order is
  * lock -> qLock, never the reverse
@@ -82,9 +84,11 @@ class VideoRenderer(ctx: Context) {
     // not block, polled from the scheduler thread
     @Volatile var audioDelayProvider: (() -> Long?)? = null
 
+    // presentAtNs: desired present time handed to the display (half a vsync before the frame's
+    // vsync, so the compositor latches it for exactly that one), 0 = as soon as decoded
     private class QueuedFrame(
         val data: ByteArray, val ptsNs: Long, val isH265: Boolean,
-        val enqueuedNs: Long, val feedAtNs: Long,
+        val enqueuedNs: Long, val feedAtNs: Long, val presentAtNs: Long,
     )
 
     private val qLock = ReentrantLock()
@@ -93,6 +97,8 @@ class VideoRenderer(ctx: Context) {
     private val queue = ArrayDeque<QueuedFrame>()   // qLock
     private var queueBytes = 0L                     // qLock
     private val pacer = FramePacer()                // qLock
+    private val cadence = VsyncCadence()            // qLock
+    private val vsync = VsyncClock()
     private var schedulerToken: Any? = null         // qLock; running scheduler's token, null = immediate mode
     private var schedulerThread: Thread? = null     // qLock
     // bumped (under qLock) whenever the queue is flushed: a frame popped before the flush is
@@ -105,6 +111,10 @@ class VideoRenderer(ctx: Context) {
     private var qDepthMax = 0
     private var fedLate = 0
     private var fedLateMaxNs = 0L
+    // benchmark log: per frame, sender step (ms) + how the cadence placed it + vsyncs held
+    private val cadenceTrace = StringBuilder()
+    private var tracePtsNs = 0L
+    private var traceVsyncNs = 0L
 
     // paced decode state, lock
     private var pacedSession = false
@@ -116,6 +126,11 @@ class VideoRenderer(ctx: Context) {
     private var outLatMaxNs = 0L
     // keyframes decoded this session (decoder resets wait for one), lock
     private var keyframes = 0L
+    // present times of frames in the decoder, by input pts (decode order = output order), lock
+    private val presentPtsUs = LongArray(PRESENT_SLOTS)
+    private val presentAtSlots = LongArray(PRESENT_SLOTS)
+    private var presentHead = 0
+    private var presentSize = 0
     private val codecDropLog = DropLog(TAG, "decoder input queue full")  // lock
     private val queueDropLog = DropLog(PACING_TAG, "frame queue full")    // qLock
 
@@ -225,7 +240,7 @@ class VideoRenderer(ctx: Context) {
     }
 
     // keyframe gating, codec (re)start, feed + render; caller holds lock
-    private fun _decode(data: ByteArray, ntpTimeNs: Long, isH265: Boolean, paced: Boolean) {
+    private fun _decode(data: ByteArray, ntpTimeNs: Long, isH265: Boolean, paced: Boolean, presentAtNs: Long = 0L) {
         _updateStats(data.size)
         if (videoWidth == 0 || videoHeight == 0) return
         // header-only scan: keyframes carry parameter sets / IDR up front
@@ -243,7 +258,7 @@ class VideoRenderer(ctx: Context) {
 
         try {
             if (codec == null) startCodec(isH265)
-            _feedToCodec(data, ntpTimeNs)
+            if (_feedToCodec(data, ntpTimeNs) && paced) _rememberPresent(ntpTimeNs / 1000, presentAtNs)
             if (paced) _awaitOutput() else drainOutput()
         } catch (e: Exception) {
             Log.w(TAG, "Codec error, resetting", e)
@@ -251,14 +266,15 @@ class VideoRenderer(ctx: Context) {
         }
     }
 
-    private fun _feedToCodec(data: ByteArray, ntpTimeNs: Long) {
-        val c = codec ?: return
+    // true if the frame went into the decoder
+    private fun _feedToCodec(data: ByteArray, ntpTimeNs: Long): Boolean {
+        val c = codec ?: return false
         // dropping a frame desyncs decoder until the next keyframe, but source would only send one on (re)connect
         val retries = if (firstFrameQueued) FEED_RETRIES else FIRST_FEED_RETRIES
         repeat(retries) {
             val idx = c.dequeueInputBuffer(FEED_WAIT_US)
             if (idx >= 0) {
-                val buf = c.getInputBuffer(idx) ?: return
+                val buf = c.getInputBuffer(idx) ?: return false
                 buf.clear()
                 buf.put(data)
                 val ptsUs = ntpTimeNs / 1000
@@ -267,12 +283,38 @@ class VideoRenderer(ctx: Context) {
                 lastFeedNs = System.nanoTime()
                 lastFedPtsUs = ptsUs
                 lastFedOutput = false
-                return
+                return true
             }
             drainOutput()
         }
         codecDrops++
         codecDropLog.hit(droppedFrames)
+        return false
+    }
+
+    private fun _rememberPresent(ptsUs: Long, atNs: Long) {
+        if (presentSize == PRESENT_SLOTS) {
+            presentHead = (presentHead + 1) % PRESENT_SLOTS
+            presentSize--
+        }
+        val i = (presentHead + presentSize) % PRESENT_SLOTS
+        presentPtsUs[i] = ptsUs
+        presentAtSlots[i] = atNs
+        presentSize++
+    }
+
+    // present time of the decoded frame with this pts, 0 = none (show as soon as possible);
+    // forgets frames before it (dropped by the decoder)
+    private fun _takePresent(ptsUs: Long): Long {
+        while (presentSize > 0) {
+            val p = presentPtsUs[presentHead]
+            if (p > ptsUs) return 0L
+            val at = presentAtSlots[presentHead]
+            presentHead = (presentHead + 1) % PRESENT_SLOTS
+            presentSize--
+            if (p == ptsUs) return at
+        }
+        return 0L
     }
 
     // scans for a keyframe NAL (IDR / parameter sets) in the first `limit` bytes
@@ -367,6 +409,8 @@ class VideoRenderer(ctx: Context) {
         _frameIntervalCount = 0
         _lastOutputFrameNs = 0L
         lastFedOutput = true
+        presentHead = 0
+        presentSize = 0
         codec?.let {
             // a reclaimed / errored codec can throw from stop(); release it regardless
             try { it.stop() } catch (_: Exception) {}
@@ -391,9 +435,10 @@ class VideoRenderer(ctx: Context) {
                 lastFedOutput = true
                 _recordOutputLatency(System.nanoTime() - lastFeedNs)
             }
-            // show it now: when paced the frame is already at its slot, and the SurfaceTexture
-            // consumer would ignore a release timestamp anyway
-            c.releaseOutputBuffer(idx, true)
+            // paced: the timestamp reaches the GL pipeline (SurfaceTexture.getTimestamp()), which
+            // queues the frame to the display for that time. otherwise shown as soon as drawn
+            val at = _takePresent(info.presentationTimeUs)
+            if (at != 0L) c.releaseOutputBuffer(idx, at) else c.releaseOutputBuffer(idx, true)
             rendered++
         }
         return rendered
@@ -470,8 +515,29 @@ class VideoRenderer(ctx: Context) {
             if (!pacer.hasClockOffset) pacer.setClockOffset(_clockOffsetNs())
             pacer.userOffsetNs = avOffsetMs * FramePacer.MS
             val now = System.nanoTime()
-            val feedAt = pacer.schedule(ptsNs, now)
-            queue.addLast(QueuedFrame(data, ptsNs, isH265, now, feedAt))
+            var feedAt = pacer.schedule(ptsNs, now)
+            val present = pacer.presentNs
+            val grid = vsync.grid()
+            var presentAt = 0L
+            if (present != 0L && grid != null) {
+                val vsyncAt = cadence.place(present, grid.periodNs, grid.vsyncNs)
+                presentAt = vsyncAt - grid.periodNs / 2
+                // the compositor latches a frame one vsync before it shows: decoded and drawn by
+                // then, whichever vsync the cadence picked (min of two non-decreasing series:
+                // decode order stays feed order)
+                feedAt = minOf(feedAt, vsyncAt - grid.periodNs - DECODE_BUDGET_NS)
+                if (benchmarkLog) {
+                    if (tracePtsNs != 0L) {
+                        cadenceTrace.append((ptsNs - tracePtsNs + FramePacer.MS / 2) / FramePacer.MS)
+                            .append(cadence.lastKind.name[0].lowercaseChar())
+                            .append((vsyncAt - traceVsyncNs + grid.periodNs / 2) / grid.periodNs)
+                            .append(' ')
+                    }
+                    tracePtsNs = ptsNs
+                    traceVsyncNs = vsyncAt
+                }
+            }
+            queue.addLast(QueuedFrame(data, ptsNs, isH265, now, feedAt, presentAt))
             queueBytes += data.size
             if (queue.size == 1) headFeedAtNs = feedAt
             qDepthSum += queue.size
@@ -486,9 +552,13 @@ class VideoRenderer(ctx: Context) {
 
     private fun _startScheduler() {
         val offsetNs = _clockOffsetNs()
+        vsync.start()
         qLock.withLock {
             _flushLocked()
             pacer.reset()
+            cadence.reset()
+            cadenceTrace.setLength(0)
+            tracePtsNs = 0L
             pacer.setClockOffset(offsetNs)
             pacer.userOffsetNs = avOffsetMs * FramePacer.MS
             _resetIntervalLocked()
@@ -511,6 +581,7 @@ class VideoRenderer(ctx: Context) {
             schedulerThread = null
             qCond.signalAll()
         }
+        vsync.stop()
         if (t == null || t === Thread.currentThread()) return
         // longest step it can be in is a codec (re)start or input retry, well under this
         t.join(JOIN_TIMEOUT_MS)
@@ -582,7 +653,7 @@ class VideoRenderer(ctx: Context) {
                     if (f != null) {
                         synchronized(lock) {
                             // flushed after the pop (stop / size change): never restart a codec for it
-                            if (gen == queueGen) _decode(f.data, f.ptsNs, f.isH265, paced = true)
+                            if (gen == queueGen) _decode(f.data, f.ptsNs, f.isH265, paced = true, presentAtNs = f.presentAtNs)
                         }
                         nextIdleDrainNs = if (lastFedOutput) Long.MAX_VALUE else System.nanoTime() + IDLE_DRAIN_POLL_NS
                     }
@@ -653,6 +724,7 @@ class VideoRenderer(ctx: Context) {
             true
         }
         if (!retired) return
+        vsync.stop()
         try {
             synchronized(lock) {
                 pacedSession = false
@@ -680,10 +752,14 @@ class VideoRenderer(ctx: Context) {
                 // periodic line only with benchmark logging (a 2 h film is ~1400 of them);
                 // mode changes / clock steps (events) are always logged
                 if (benchmarkLog) {
+                    val g = vsync.grid()
                     line = pacer.report(now) + String.format(Locale.US,
-                        " queue=%d (avg %.1f max %d) fedLate=%d (max +%.1fms)",
+                        " queue=%d (avg %.1f max %d) fedLate=%d (max +%.1fms) vsync=%s film=%s resyncs=%d corrections=%d",
                         queue.size, if (qDepthN > 0) qDepthSum.toDouble() / qDepthN else 0.0, qDepthMax,
-                        fedLate, fedLateMaxNs / 1e6)
+                        fedLate, fedLateMaxNs / 1e6,
+                        g?.let { String.format(Locale.US, "%.3fms", it.periodNs / 1e6) } ?: "n/a",
+                        cadence.contentPeriodNs?.let { String.format(Locale.US, "%.2ffps", 1e9 / it) } ?: "n/a",
+                        cadence.resyncs, cadence.corrections) + pipeline.takeReport()
                 } else {
                     pacer.resetInterval()
                 }
@@ -703,6 +779,9 @@ class VideoRenderer(ctx: Context) {
         }
         val l = line ?: return
         Log.i(PACING_TAG, l + out)
+        // sender step ms, c = cadence / o = off the film's grid / r = restart, vsyncs held
+        val trace = qLock.withLock { cadenceTrace.toString().also { cadenceTrace.setLength(0) } }
+        trace.chunked(TRACE_CHUNK).forEach { Log.i(CADENCE_TAG, it) }
     }
 
     // CLOCK_REALTIME - CLOCK_MONOTONIC: maps sender timestamps onto System.nanoTime()
@@ -736,6 +815,8 @@ class VideoRenderer(ctx: Context) {
         private const val TAG = "VideoRenderer"
         private const val BENCH_TAG = "BENCHMARK"
         private const val PACING_TAG = "VideoPacing"
+        private const val CADENCE_TAG = "VideoCadence"
+        private const val TRACE_CHUNK = 900
         private const val FEED_WAIT_US = 20_000L
         private const val FEED_RETRIES = 10
         private const val FIRST_FEED_RETRIES = 50
@@ -747,6 +828,9 @@ class VideoRenderer(ctx: Context) {
         private const val HARD_MAX_FRAMES = 360
         private const val HARD_MAX_BYTES = 32L * 1024 * 1024
 
+        // feed -> frame queued to the display: decode (6..22 ms for 1080p on a Realtek TV SoC),
+        // the GL draw and a margin
+        private const val DECODE_BUDGET_NS = 35 * FramePacer.MS
         private const val OUTPUT_WAIT_NS = 12 * FramePacer.MS
         private const val OUTPUT_POLL_US = 2_000L
         private const val IDLE_DRAIN_POLL_NS = 4 * FramePacer.MS
@@ -764,5 +848,7 @@ class VideoRenderer(ctx: Context) {
         private const val DROP_LOG_INTERVAL_NS = 1_000 * FramePacer.MS
         // parameter sets + IDR slice header sit at the start of a keyframe access unit
         private const val KEYFRAME_SCAN_BYTES = 1024
+        // frames the decoder can hold at once, with room to spare
+        private const val PRESENT_SLOTS = 64
     }
 }

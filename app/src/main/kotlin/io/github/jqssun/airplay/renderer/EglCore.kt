@@ -4,6 +4,7 @@ import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
+import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.util.Log
 import android.view.Surface
@@ -90,6 +91,10 @@ class EglCore : AutoCloseable {
     fun destroySurface(surface: EGLSurface) = EGL14.eglDestroySurface(display, surface)
 
     fun swap(surface: EGLSurface) = EGL14.eglSwapBuffers(display, surface)
+
+    // the compositor shows the next swap of surface at the first vsync at or after timeNs (mono)
+    fun setPresentationTime(surface: EGLSurface, timeNs: Long) =
+        EGLExt.eglPresentationTimeANDROID(display, surface, timeNs)
 
     fun query(surface: EGLSurface, what: Int): Int {
         val v = IntArray(1)

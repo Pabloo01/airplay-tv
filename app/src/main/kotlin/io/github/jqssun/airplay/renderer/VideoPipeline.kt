@@ -17,13 +17,18 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 // decodes into an app-owned SurfaceTexture that outlives display surface
 // gl thread blits it to any surface attached, so fullscreen toggles re-point display without restarting codec
 // display surface fills the screen; the frame (or its black-bar crop) is aspect-fit with glViewport
 // frame-available callbacks arrive on a dedicated handler thread (never the main looper) and are
-// counted, so every queued decoder buffer is latched and the newest one shown
+// counted, so every queued decoder buffer is latched in order.
+// timing: a frame whose SurfaceTexture timestamp is a monotonic time near now (VideoRenderer's
+// paced decode sets it) is queued to the display with that presentation time, so the compositor
+// shows it on exactly its vsync however early it was drawn; any other frame shows as soon as drawn
 class VideoPipeline {
 
     private val lock = Object()
@@ -82,6 +87,13 @@ class VideoPipeline {
     private var animStartMs = 0L
     private var animating = false
     private var lastRenderMs = 0L
+    // last video frame drawn (uptime ms) and its presentation time (mono ns, 0 = untimed)
+    private var lastFrameMs = 0L
+    private var lastPresentNs = 0L
+    // frames queued for their vsync, drawn after their present time, replaced unseen by a newer one
+    private val statTimed = AtomicLong()
+    private val statLate = AtomicLong()
+    private val statSkipped = AtomicLong()
     private var lastDetectMs = 0L
     private var probeFbo = 0
     private var probeTex = 0
@@ -163,8 +175,10 @@ class VideoPipeline {
             var redraw = false
             synchronized(lock) {
                 while (running && pendingFrames == 0 && !displayDirty && !redrawPending) {
-                    if (!animating) {
-                        lock.wait()
+                    // video frames carry the crop easing along while they flow: extra redraws
+                    // would only queue copies of a frame that is waiting for its vsync
+                    if (!animating || SystemClock.uptimeMillis() - lastFrameMs < FLOWING_MS) {
+                        if (animating) lock.wait(ANIM_FRAME_MS) else lock.wait()
                         continue
                     }
                     // crop easing on a still picture: repaint at ~display rate until it settles
@@ -218,20 +232,41 @@ class VideoPipeline {
     }
 
     // frames: buffers signalled since the last wakeup; each updateTexImage latches the oldest
-    // queued one, so latch them all (freeing the decoder's buffers) and draw only the newest
+    // queued one. each is drawn and queued for its own vsync, except an older one whose time has
+    // passed (the newer frame behind it replaces it); untimed, only the newest is drawn
     private fun _consumeAndDraw(frames: Int) {
         val st = surfaceTexture ?: return
         val egl = egl ?: return
         val shown = window != EGL14.EGL_NO_SURFACE
         // no display: keep consuming so decoder doesn't stall
         if (shown) egl.makeCurrent(window) else egl.makeCurrent()
-        repeat(frames) { st.updateTexImage() }
-        st.getTransformMatrix(texMatrix)
-        hasFrame = true
-        if (shown) _render()
+        for (i in 0 until frames) {
+            st.updateTexImage()
+            val ts = st.timestamp
+            val now = System.nanoTime()
+            val timed = abs(ts - now) < TIMED_WINDOW_NS
+            if (i < frames - 1 && (!timed || ts <= now)) {
+                if (timed) statSkipped.incrementAndGet()
+                continue
+            }
+            st.getTransformMatrix(texMatrix)
+            hasFrame = true
+            lastFrameMs = SystemClock.uptimeMillis()
+            lastPresentNs = if (timed) ts else 0L
+            if (!shown) continue
+            if (timed) {
+                statTimed.incrementAndGet()
+                if (ts <= now) statLate.incrementAndGet()
+            }
+            _render(lastPresentNs)
+        }
         // after swap so the shown frame never waits on the readback
         _detectBars()
     }
+
+    // presentation diagnostics since the last call (scheduler thread)
+    fun takeReport(): String = String.format(Locale.US, " shown=%d late=%d replaced=%d",
+        statTimed.getAndSet(0), statLate.getAndSet(0), statSkipped.getAndSet(0))
 
     // repaint last frame after a crop/setting change; idle source may send nothing new
     private fun _redraw() {
@@ -242,10 +277,12 @@ class VideoPipeline {
             return
         }
         egl.makeCurrent(window)
-        _render()
+        // the latched frame may still be waiting for its vsync: never show it earlier
+        _render(if (lastPresentNs > System.nanoTime()) lastPresentNs else 0L)
     }
 
-    private fun _render() {
+    // presentNs: show at the first vsync at or after it (mono ns), 0 = as soon as possible
+    private fun _render(presentNs: Long = 0L) {
         _syncCrop()
         val now = SystemClock.uptimeMillis()
         lastRenderMs = now
@@ -268,6 +305,7 @@ class VideoPipeline {
         fitViewport(aspect, winW, winH, margin, viewport)
         GLES20.glViewport(viewport[0], viewport[1], viewport[2], viewport[3])
         _drawQuad(c)
+        if (presentNs != 0L) egl?.setPresentationTime(window, presentNs)
         egl?.swap(window)
     }
 
@@ -514,6 +552,11 @@ class VideoPipeline {
         // crop changes ease in over this long instead of cutting
         private const val CROP_ANIM_MS = 300L
         private const val ANIM_FRAME_MS = 16L
+        // a frame drawn this recently: video is flowing
+        private const val FLOWING_MS = 100L
+        // a SurfaceTexture timestamp this close to now is a presentation time set by paced
+        // decode; sender timestamps (realtime clock) are decades away
+        private const val TIMED_WINDOW_NS = 2_000_000_000L
         private const val PROBE_SIZE = 256
         private const val PROBE_MIN = 16
         // per side; EBU/SMPTE title-safe area
